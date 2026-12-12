@@ -44,6 +44,20 @@ func SetGeoUpdateInterval(newGeoUpdateInterval int) {
 	updateInterval = newGeoUpdateInterval
 }
 
+func readGeoWithFallback(primary string, path string, oldHash utils.HashType) ([]byte, utils.HashType, error) {
+	var lastErr error
+	for _, candidate := range geodata.FallbackURLs(primary) {
+		vehicle := resource.NewHTTPVehicle(candidate, path, "", nil, defaultHttpTimeout, 0)
+		data, hash, err := vehicle.Read(context.Background(), oldHash)
+		if err == nil {
+			return data, hash, nil
+		}
+		lastErr = err
+		log.Warnln("[GEO] Download %s failed (%v), trying fallback", candidate, err)
+	}
+	return nil, oldHash, lastErr
+}
+
 func UpdateMMDB() (err error) {
 	sendGeoUpdateStatus("MMDB", true, false, nil)
 	var skipped bool
@@ -54,7 +68,7 @@ func UpdateMMDB() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := readGeoWithFallback(geodata.MmdbUrl(), C.Path.MMDB(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download MMDB database file: %w", err)
 	}
@@ -72,9 +86,8 @@ func UpdateMMDB() (err error) {
 	}
 	_ = instance.Close()
 
-	defer mmdb.ReloadIP()
-	mmdb.IPInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
-	if err = vehicle.Write(data); err != nil {
+	mmdb.CloseIP()
+	if err = saveFile(data, C.Path.MMDB()); err != nil {
 		return fmt.Errorf("can't save MMDB database file: %w", err)
 	}
 	return nil
@@ -90,7 +103,7 @@ func UpdateASN() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := readGeoWithFallback(geodata.ASNUrl(), C.Path.ASN(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download ASN database file: %w", err)
 	}
@@ -108,9 +121,8 @@ func UpdateASN() (err error) {
 	}
 	_ = instance.Close()
 
-	defer mmdb.ReloadASN()
-	mmdb.ASNInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
-	if err = vehicle.Write(data); err != nil {
+	mmdb.CloseASN()
+	if err = saveFile(data, C.Path.ASN()); err != nil {
 		return fmt.Errorf("can't save ASN database file: %w", err)
 	}
 	return nil
@@ -122,13 +134,16 @@ func UpdateGeoIp() (err error) {
 	defer func() { sendGeoUpdateStatus("GEOIP", false, skipped, err) }()
 
 	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	if err != nil {
+		return fmt.Errorf("can't get geo data loader: %w", err)
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := readGeoWithFallback(geodata.GeoIpUrl(), C.Path.GeoIP(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download GeoIP database file: %w", err)
 	}
@@ -144,10 +159,10 @@ func UpdateGeoIp() (err error) {
 		return fmt.Errorf("invalid GeoIP database file: %s", err)
 	}
 
-	defer geodata.ClearGeoIPCache()
-	if err = vehicle.Write(data); err != nil {
+	if err = saveFile(data, C.Path.GeoIP()); err != nil {
 		return fmt.Errorf("can't save GeoIP database file: %w", err)
 	}
+	geodata.ClearGeoIPCache()
 	return nil
 }
 
@@ -157,13 +172,16 @@ func UpdateGeoSite() (err error) {
 	defer func() { sendGeoUpdateStatus("GEOSITE", false, skipped, err) }()
 
 	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	if err != nil {
+		return fmt.Errorf("can't get geo data loader: %w", err)
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := readGeoWithFallback(geodata.GeoSiteUrl(), C.Path.GeoSite(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download GeoSite database file: %w", err)
 	}
@@ -179,10 +197,10 @@ func UpdateGeoSite() (err error) {
 		return fmt.Errorf("invalid GeoSite database file: %s", err)
 	}
 
-	defer geodata.ClearGeoSiteCache()
-	if err = vehicle.Write(data); err != nil {
+	if err = saveFile(data, C.Path.GeoSite()); err != nil {
 		return fmt.Errorf("can't save GeoSite database file: %w", err)
 	}
+	geodata.ClearGeoSiteCache()
 	return nil
 }
 

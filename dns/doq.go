@@ -128,9 +128,13 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	if err != nil {
-		// If we're unable to exchange messages, make sure the connection is
-		// closed and signal about an internal error.
-		doq.closeConnWithError(err)
+		// Routine per-query timeouts/cancellations (e.g. 100ms AAAA lookup)
+		// must not tear down the shared QUIC connection for concurrent callers.
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			// If we're unable to exchange messages, make sure the connection is
+			// closed and signal about an internal error.
+			doq.closeConnWithError(err)
+		}
 	}
 
 	return msg, err
@@ -238,22 +242,27 @@ func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
 // connection.  If it is false, we will forcibly create a new connection and
 // close the existing one if needed.
 func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*quic.Conn, error) {
-	var conn *quic.Conn
 	doq.connMu.RLock()
-	conn = doq.conn
+	conn := doq.conn
 	if conn != nil && useCached {
 		doq.connMu.RUnlock()
 
 		return conn, nil
 	}
-	if conn != nil {
-		// we're recreating the connection, let's create a new one.
-		_ = conn.CloseWithError(QUICCodeNoError, "")
-	}
 	doq.connMu.RUnlock()
 
 	doq.connMu.Lock()
 	defer doq.connMu.Unlock()
+
+	// Double-check after upgrading RLock -> Lock so concurrent callers don't
+	// race to open duplicate QUIC connections on cold start.
+	if doq.conn != nil {
+		if useCached {
+			return doq.conn, nil
+		}
+		_ = doq.conn.CloseWithError(QUICCodeNoError, "")
+		doq.conn = nil
+	}
 
 	var err error
 	conn, err = doq.openConnection(ctx)

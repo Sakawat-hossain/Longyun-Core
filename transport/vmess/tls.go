@@ -111,7 +111,17 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		return nil, err
 	}
 
-	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
+	fp := cfg.ClientFingerprint
+	if fp == "" {
+		fp = tlsC.DefaultClientFingerprint()
+	}
+	if fp == "" && cfg.Reality != nil {
+		// Upstream drops global-client-fingerprint and fails REALITY if omitted;
+		// default to Chrome so REALITY subscriptions without per-node fingerprint work.
+		fp = "chrome"
+	}
+
+	if clientFingerprint, ok := tlsC.GetFingerprint(fp); ok {
 		if cfg.Reality != nil {
 			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
 		}

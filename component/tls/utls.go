@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"sync"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/once"
@@ -37,6 +38,26 @@ func Server(c net.Conn, config *utls.Config) *Conn {
 
 func NewListener(inner net.Listener, config *Config) net.Listener {
 	return utls.NewListener(inner, config)
+}
+
+var (
+	defaultClientFingerprintMu sync.RWMutex
+	defaultClientFingerprint   string
+)
+
+// SetDefaultClientFingerprint stores the config-level global-client-fingerprint
+// fallback used when a proxy omits client-fingerprint.
+func SetDefaultClientFingerprint(fp string) {
+	defaultClientFingerprintMu.Lock()
+	defer defaultClientFingerprintMu.Unlock()
+	defaultClientFingerprint = fp
+}
+
+// DefaultClientFingerprint returns the configured global-client-fingerprint fallback.
+func DefaultClientFingerprint() string {
+	defaultClientFingerprintMu.RLock()
+	defer defaultClientFingerprintMu.RUnlock()
+	return defaultClientFingerprint
 }
 
 func GetFingerprint(clientFingerprint string) (UClientHelloID, bool) {

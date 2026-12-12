@@ -198,12 +198,40 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		option.UdpMTU = 1200 - 3
 	}
 
-	quicConfig := &quic.Config{
-		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+	initialStreamWindow := option.InitialStreamReceiveWindow
+	if initialStreamWindow == 0 {
+		initialStreamWindow = 8 << 20 // 8 MiB
 	}
+	maxStreamWindow := option.MaxStreamReceiveWindow
+	if maxStreamWindow == 0 {
+		maxStreamWindow = 32 << 20 // 32 MiB
+	}
+	initialConnWindow := option.InitialConnectionReceiveWindow
+	if initialConnWindow == 0 {
+		initialConnWindow = 20 << 20 // 20 MiB
+	}
+	maxConnWindow := option.MaxConnectionReceiveWindow
+	if maxConnWindow == 0 {
+		maxConnWindow = 64 << 20 // 64 MiB
+	}
+
+	quicConfig := &quic.Config{
+		InitialStreamReceiveWindow:     initialStreamWindow,
+		MaxStreamReceiveWindow:         maxStreamWindow,
+		InitialConnectionReceiveWindow: initialConnWindow,
+		MaxConnectionReceiveWindow:     maxConnWindow,
+	}
+
+	packetListener := qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+		pc, err := outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
+		if err != nil {
+			return nil, err
+		}
+		// Resize kernel UDP buffers on the raw *net.UDPConn before sing-quic
+		// wraps it in SalamanderPacketConn/GeckoPacketConn (which hides SetReadBuffer).
+		common.SetUDPBuffers(pc)
+		return pc, nil
+	})
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
@@ -220,7 +248,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UDPDisabled:        false,
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
-		PacketListener:     outbound.dialer,
+		PacketListener:     packetListener,
 		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {

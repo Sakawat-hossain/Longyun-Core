@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,23 +70,100 @@ func SetASNUrl(url string) {
 	asnUrl = url
 }
 
-func downloadToPath(url string, path string) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*90)
+var geoMirrorTemplates = []string{
+	"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/%s",
+	"https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/%s",
+	"https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/%s",
+	"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/%s",
+}
+
+// FallbackURLs returns an ordered slice starting with primary, followed by
+// resilient CDN mirrors when primary points at a known meta-rules-dat asset.
+func FallbackURLs(primary string) []string {
+	urls := make([]string, 0, len(geoMirrorTemplates)+1)
+	if primary != "" {
+		urls = append(urls, primary)
+	}
+	var assetName string
+	for _, prefix := range []string{
+		"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/",
+		"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
+		"https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
+		"https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/",
+	} {
+		if strings.HasPrefix(primary, prefix) {
+			assetName = strings.TrimPrefix(primary, prefix)
+			break
+		}
+	}
+	if assetName != "" {
+		for _, tmpl := range geoMirrorTemplates {
+			candidate := fmt.Sprintf(tmpl, assetName)
+			if candidate != primary {
+				urls = append(urls, candidate)
+			}
+		}
+	}
+	return urls
+}
+
+func downloadSingleToPath(url string, path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 	defer cancel()
 	resp, err := mihomoHttp.HttpRequest(ctx, url, http.MethodGet, nil, nil)
 	if err != nil {
-		return
+		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("unexpected status %s", resp.Status)
+	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".geodata-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	return err
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func downloadToPath(url string, path string) error {
+	var lastErr error
+	for _, candidate := range FallbackURLs(url) {
+		if err := downloadSingleToPath(candidate, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			log.Warnln("Download %s failed (%v), trying next mirror if available", candidate, err)
+		}
+	}
+	return lastErr
 }
 
 func InitGeoSite() error {

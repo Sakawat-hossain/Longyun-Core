@@ -23,6 +23,8 @@ var (
 	asnReader ASNReader
 	ipOnce    sync.Once
 	asnOnce   sync.Once
+	ipMu      sync.Mutex
+	asnMu     sync.Mutex
 )
 
 func LoadFromBytes(buffer []byte) {
@@ -88,9 +90,38 @@ func ASNInstance() ASNReader {
 }
 
 func ReloadIP() {
+	ipMu.Lock()
+	defer ipMu.Unlock()
 	mihomoOnce.Reset(&ipOnce)
 }
 
 func ReloadASN() {
+	asnMu.Lock()
+	defer asnMu.Unlock()
+	mihomoOnce.Reset(&asnOnce)
+}
+
+// CloseIP safely closes an already-opened IP MMDB reader without forcing a
+// load (which would Fatalln if the file does not exist yet on disk) and resets
+// ipOnce so the next lookup opens the new database.
+func CloseIP() {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	if ipReader.Reader != nil {
+		_ = ipReader.Reader.Close()
+		ipReader.Reader = nil
+	}
+	mihomoOnce.Reset(&ipOnce)
+}
+
+// CloseASN safely closes an already-opened ASN MMDB reader without forcing a
+// load and resets asnOnce so the next lookup opens the new database.
+func CloseASN() {
+	asnMu.Lock()
+	defer asnMu.Unlock()
+	if asnReader.Reader != nil {
+		_ = asnReader.Reader.Close()
+		asnReader.Reader = nil
+	}
 	mihomoOnce.Reset(&asnOnce)
 }

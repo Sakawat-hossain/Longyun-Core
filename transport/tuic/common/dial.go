@@ -16,6 +16,27 @@ type PacketDialer interface {
 	ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error)
 }
 
+const desiredUDPBufferSize = 8 << 20 // 8 MiB
+
+// SetUDPBuffers expands kernel SO_RCVBUF / SO_SNDBUF on pc (and any underlying
+// Upstream PacketConn) before obfuscators like Salamander/Gecko wrap it and
+// hide SetReadBuffer/SetWriteBuffer from quic-go.
+func SetUDPBuffers(pc net.PacketConn) {
+	for cur := any(pc); cur != nil; {
+		if b, ok := cur.(interface{ SetReadBuffer(int) error }); ok {
+			_ = b.SetReadBuffer(desiredUDPBufferSize)
+		}
+		if b, ok := cur.(interface{ SetWriteBuffer(int) error }); ok {
+			_ = b.SetWriteBuffer(desiredUDPBufferSize)
+		}
+		up, ok := cur.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		cur = up.Upstream()
+	}
+}
+
 type DialQuicOption struct {
 	Early              bool
 	ConnectionIDLength int
@@ -34,6 +55,7 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 			if err != nil {
 				return nil, err
 			}
+			SetUDPBuffers(packetConn)
 			transport := quic.Transport{
 				Conn:               packetConn,
 				ConnectionIDLength: option.ConnectionIDLength,

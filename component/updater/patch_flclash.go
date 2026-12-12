@@ -20,7 +20,6 @@ import (
 )
 
 func UpdateMMDBWithPath(path string) (err error) {
-	defer mmdb.ReloadIP()
 	data, err := downloadForBytes(geodata.MmdbUrl())
 	if err != nil {
 		return fmt.Errorf("can't download MMDB database file: %w", err)
@@ -31,7 +30,9 @@ func UpdateMMDBWithPath(path string) (err error) {
 	}
 	_ = instance.Close()
 
-	mmdb.IPInstance().Reader.Close()
+	// Close any open mmap'd reader before replacing the file, without calling
+	// IPInstance() which Fatallns if the file does not exist yet on disk.
+	mmdb.CloseIP()
 	if err = saveFile(data, path); err != nil {
 		return fmt.Errorf("can't save MMDB database file: %w", err)
 	}
@@ -39,7 +40,6 @@ func UpdateMMDBWithPath(path string) (err error) {
 }
 
 func UpdateASNWithPath(path string) (err error) {
-	defer mmdb.ReloadASN()
 	data, err := downloadForBytes(geodata.ASNUrl())
 	if err != nil {
 		return fmt.Errorf("can't download ASN database file: %w", err)
@@ -51,7 +51,7 @@ func UpdateASNWithPath(path string) (err error) {
 	}
 	_ = instance.Close()
 
-	mmdb.ASNInstance().Reader.Close()
+	mmdb.CloseASN()
 	if err = saveFile(data, path); err != nil {
 		return fmt.Errorf("can't save ASN database file: %w", err)
 	}
@@ -73,6 +73,7 @@ func UpdateGeoIpWithPath(path string) (err error) {
 	if err = saveFile(data, path); err != nil {
 		return fmt.Errorf("can't save GeoIP database file: %w", err)
 	}
+	geodata.ClearGeoIPCache()
 	return nil
 }
 
@@ -93,5 +94,6 @@ func UpdateGeoSiteWithPath(path string) (err error) {
 	if err = saveFile(data, path); err != nil {
 		return fmt.Errorf("can't save GeoSite database file: %w", err)
 	}
+	geodata.ClearGeoSiteCache()
 	return nil
 }
