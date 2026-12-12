@@ -96,7 +96,9 @@ func (u *URLTest) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (u *URLTest) healthCheck() {
 	u.fastSingle.Reset()
+	u.fastNode = nil
 	u.GroupBase.healthCheck()
+	u.fastNode = nil
 	u.fastSingle.Reset()
 }
 

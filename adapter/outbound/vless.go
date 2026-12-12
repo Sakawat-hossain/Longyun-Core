@@ -347,21 +347,38 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
+func (v *Vless) dialAndStream(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
+	maxAttempts := 1
+	if v.realityConfig != nil && v.option.Network != "grpc" && v.option.Network != "xhttp" {
+		maxAttempts = 2
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		rawConn, dialErr := v.dialContext(ctx)
+		if dialErr != nil {
+			return nil, fmt.Errorf("%s connect error: %s", v.addr, dialErr.Error())
+		}
+		streamConn, streamErr := v.StreamConnContext(ctx, rawConn, metadata)
+		if streamErr == nil {
+			return streamConn, nil
+		}
+		_ = rawConn.Close()
+		lastErr = streamErr
+		if attempt+1 < maxAttempts && errors.Is(streamErr, tlsC.ErrRealityMLKEMFallback) && ctx.Err() == nil {
+			continue
+		}
+		break
+	}
+	return nil, fmt.Errorf("%s connect error: %s", v.addr, lastErr.Error())
+}
+
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := v.dialContext(ctx)
+	c, err := v.dialAndStream(ctx, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, err
 	}
-	defer func(c net.Conn) {
-		safeConnClose(c, err)
-	}(c)
-
-	c, err = v.StreamConnContext(ctx, c, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
-	}
-	return NewConn(c, v), err
+	return NewConn(c, v), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -370,17 +387,9 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, err
 	}
 
-	c, err := v.dialContext(ctx)
+	c, err := v.dialAndStream(ctx, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
-	}
-	defer func(c net.Conn) {
-		safeConnClose(c, err)
-	}(c)
-
-	c, err = v.StreamConnContext(ctx, c, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, err
 	}
 
 	if v.option.XUDP {

@@ -12,9 +12,11 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
@@ -26,16 +28,72 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const RealityMaxShortIDLen = 8
+const (
+	RealityMaxShortIDLen      = 8
+	realityMLKEMDowngradeTTL  = time.Hour
+)
+
+// ErrRealityMLKEMFallback indicates a REALITY handshake failed while offering
+// X25519MLKEM768 and recorded a legacy X25519 fallback for the endpoint so the
+// caller can immediately re-dial without PQ key share.
+var ErrRealityMLKEMFallback = errors.New("REALITY handshake triggered legacy X25519 fallback")
+
+var realityMLKEMLegacyCache sync.Map // string -> time.Time
+
+func realityCacheKey(realityConfig *RealityConfig, serverName string) string {
+	var pubHex string
+	if realityConfig != nil && realityConfig.PublicKey != nil {
+		pubHex = hex.EncodeToString(realityConfig.PublicKey.Bytes())
+	}
+	return pubHex + "|" + serverName
+}
+
+func isRealityMLKEMLegacy(key string) bool {
+	if v, ok := realityMLKEMLegacyCache.Load(key); ok {
+		if expiry, ok := v.(time.Time); ok && time.Now().Before(expiry) {
+			return true
+		}
+		realityMLKEMLegacyCache.Delete(key)
+	}
+	return false
+}
+
+func markRealityMLKEMLegacy(key string) {
+	realityMLKEMLegacyCache.Store(key, time.Now().Add(realityMLKEMDowngradeTTL))
+}
+
+func clearRealityMLKEMCache() {
+	realityMLKEMLegacyCache.Range(func(key, _ any) bool {
+		realityMLKEMLegacyCache.Delete(key)
+		return true
+	})
+}
 
 type RealityConfig struct {
 	PublicKey *ecdh.PublicKey
 	ShortID   [RealityMaxShortIDLen]byte
 
 	SupportX25519MLKEM768 bool
+	DisableX25519MLKEM768 bool
+}
+
+func (rc *RealityConfig) shouldUseMLKEM(cacheKey string) bool {
+	if rc == nil {
+		return false
+	}
+	if rc.DisableX25519MLKEM768 {
+		return false
+	}
+	if rc.SupportX25519MLKEM768 {
+		return !isRealityMLKEMLegacy(cacheKey)
+	}
+	return !isRealityMLKEMLegacy(cacheKey)
 }
 
 func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {
+	cacheKey := realityCacheKey(realityConfig, serverName)
+	useMLKEM := realityConfig.shouldUseMLKEM(cacheKey)
+
 	for retry := 0; ; retry++ {
 		verifier := &realityVerifier{
 			serverName: serverName,
@@ -55,7 +113,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			return nil, err
 		}
 
-		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
+		if !useMLKEM {
 			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
 			if err != nil {
 				return nil, err
@@ -117,12 +175,23 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 
 		err = uConn.HandshakeContext(ctx)
 		if err != nil {
+			if useMLKEM && ctx.Err() == nil {
+				markRealityMLKEMLegacy(cacheKey)
+				log.Debugln("REALITY ML-KEM handshake failed for %s (%v); cached legacy X25519 fallback", serverName, err)
+				return nil, errors.Join(ErrRealityMLKEMFallback, err)
+			}
 			return nil, err
 		}
 
 		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
 
 		if !verifier.verified {
+			if useMLKEM {
+				markRealityMLKEMLegacy(cacheKey)
+				log.Debugln("REALITY auth unverified with ML-KEM for %s; cached legacy X25519 fallback", serverName)
+				_ = uConn.Close()
+				return nil, ErrRealityMLKEMFallback
+			}
 			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
 			return nil, errors.New("REALITY authentication failed")
 		}

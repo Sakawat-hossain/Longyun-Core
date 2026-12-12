@@ -16,9 +16,14 @@ import (
 func connectionRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getConnections)
+	r.Get("/traffic", getNodeTraffic)
 	r.Delete("/", closeAllConnections)
 	r.Delete("/{id}", closeConnection)
 	return r
+}
+
+func getNodeTraffic(w http.ResponseWriter, r *http.Request) {
+	render.JSON(w, r, statistic.DefaultManager.NodeTraffic())
 }
 
 func getConnections(w http.ResponseWriter, r *http.Request) {

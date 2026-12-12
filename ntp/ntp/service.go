@@ -81,6 +81,8 @@ func (srv *Service) Stop() {
 	srv.cancel()
 }
 
+const clockSkewNotifyThreshold = 15 * time.Second
+
 func (srv *Service) applyOffset(offset time.Duration, remoteTime time.Time) {
 	if offset > time.Duration(0) {
 		log.Infoln("System clock is ahead of NTP time by %s", offset)
@@ -88,6 +90,9 @@ func (srv *Service) applyOffset(offset time.Duration, remoteTime time.Time) {
 		log.Infoln("System clock is behind NTP time by %s", -offset)
 	}
 	mihomoNtp.SetOffset(offset)
+	if offset >= clockSkewNotifyThreshold || offset <= -clockSkewNotifyThreshold {
+		mihomoNtp.NotifySkew(offset)
+	}
 	if srv.syncSystemTime {
 		syncErr := setSystemTime(remoteTime)
 		if syncErr == nil {

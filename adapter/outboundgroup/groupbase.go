@@ -30,9 +30,10 @@ type GroupBase struct {
 	failedTestMux     sync.Mutex
 	failedTimes       int
 	failedTime        time.Time
-	failedTesting     atomic.Bool
-	testTimeout       int
-	maxFailedTimes    int
+	failedTesting       atomic.Bool
+	lastAutoCheckUnixMs atomic.Int64
+	testTimeout         int
+	maxFailedTimes      int
 	emptyFallback     C.Proxy
 
 	// for GetProxies
@@ -262,6 +263,57 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	}
 }
 
+const quicBlackholeCheckCooldownMs = 3000
+
+func isQUICAdapter(adapterType C.AdapterType) bool {
+	switch adapterType {
+	case C.Hysteria, C.Hysteria2, C.Tuic, C.WireGuard, C.ShadowQuic, C.Masque:
+		return true
+	default:
+		return false
+	}
+}
+
+func isQUICBlackholeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"i/o timeout",
+		"timeout",
+		"no recent network activity",
+		"crypto_error",
+		"handshake",
+		"connection reset",
+		"broken pipe",
+		"eof",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (gb *GroupBase) triggerDebouncedHealthCheck(fn func()) {
+	nowMs := time.Now().UnixMilli()
+	prev := gb.lastAutoCheckUnixMs.Load()
+	if nowMs-prev < quicBlackholeCheckCooldownMs {
+		return
+	}
+	if !gb.lastAutoCheckUnixMs.CompareAndSwap(prev, nowMs) {
+		return
+	}
+	gb.failedTestMux.Lock()
+	gb.failedTimes = 0
+	gb.failedTestMux.Unlock()
+	fn()
+}
+
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {
 	if adapterType == C.Direct || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
 		return
@@ -272,8 +324,10 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 	}
 
 	go func() {
-		if strings.Contains(err.Error(), "connection refused") {
-			fn()
+		if strings.Contains(err.Error(), "connection refused") ||
+			(isQUICAdapter(adapterType) && isQUICBlackholeError(err)) {
+			log.Warnln("ProxyGroup %s (%s) fast-failover triggered: %v", gb.Name(), adapterType, err)
+			gb.triggerDebouncedHealthCheck(fn)
 			return
 		}
 
@@ -293,6 +347,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
 			if gb.failedTimes >= gb.maxFailedTimes {
 				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+				gb.failedTimes = 0
 				fn()
 			}
 		}
