@@ -484,6 +484,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 	switch option.PacketEncoding {
 	case "packetaddr", "packet":
 		option.PacketAddr = true
+		option.XUDP = false
 	case "xudp":
 		option.XUDP = true
 	}

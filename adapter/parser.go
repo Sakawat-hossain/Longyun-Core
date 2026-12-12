@@ -56,7 +56,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewHttp(*httpOption)
 	case "vmess":
-		vmessOption := &outbound.VmessOption{BasicOption: basicOption}
+		vmessOption := &outbound.VmessOption{BasicOption: basicOption, XUDP: true}
 		err = decoder.Decode(mapping, vmessOption)
 		if err != nil {
 			break

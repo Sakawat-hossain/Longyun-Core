@@ -6,10 +6,10 @@ on:
       - "README.md"
       - ".github/ISSUE_TEMPLATE/**"
     branches:
-      - Alpha
+      - main
   pull_request:
     branches:
-      - Alpha
+      - main
 
 jobs:
   test:
