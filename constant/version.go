@@ -10,7 +10,7 @@ var (
 	// A core that misreports its version is worse than one that reports
 	// nothing, and it cost real time during the v1.19.30 rebase — there was no
 	// way to ask a running core what it actually was.
-	Version = "1.0.2"
+	Version = "1.0.3"
 
 	// The mihomo release this fork is rebased onto. Tracked separately because
 	// Version follows our releases, not upstream's, so neither number can stand
