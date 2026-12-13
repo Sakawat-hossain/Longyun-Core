@@ -55,3 +55,70 @@ func TestQUICBlackholeDetectorTriggersDebouncedFailover(t *testing.T) {
 		t.Fatalf("expected cooldown debounce to keep healthCheck calls at 1, got %d", calls.Load())
 	}
 }
+
+func TestTCPFailoverAccumulatesAcrossSlowTimeouts(t *testing.T) {
+	gb := NewGroupBase(GroupBaseOption{
+		Name:        "SS-Auto",
+		Type:        C.Fallback,
+		TestTimeout: 50,
+	})
+	if gb.maxFailedTimes != 3 {
+		t.Fatalf("expected default maxFailedTimes=3, got %d", gb.maxFailedTimes)
+	}
+
+	var calls atomic.Int32
+	done := make(chan struct{}, 1)
+	trigger := func() {
+		if calls.Add(1) == 1 {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		gb.onDialFailed(C.Shadowsocks, errors.New("i/o timeout"), trigger)
+		time.Sleep(70 * time.Millisecond)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 healthCheck calls before 3rd failure, got %d", calls.Load())
+	}
+
+	gb.onDialFailed(C.Shadowsocks, errors.New("i/o timeout"), trigger)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected failover healthCheck on 3rd failure within minFailoverWindow")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 healthCheck call after 3rd failure, got %d", calls.Load())
+	}
+}
+
+func TestSevereRealityHandshakeTriggersDebouncedFailover(t *testing.T) {
+	gb := NewGroupBase(GroupBaseOption{
+		Name: "REALITY-Auto",
+		Type: C.Fallback,
+	})
+
+	var calls atomic.Int32
+	done := make(chan struct{}, 1)
+	gb.onDialFailed(C.Vless, errors.New("reality handshake failed"), func() {
+		if calls.Add(1) == 1 {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected immediate debounced healthCheck on REALITY handshake failure")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 healthCheck call, got %d", calls.Load())
+	}
+}

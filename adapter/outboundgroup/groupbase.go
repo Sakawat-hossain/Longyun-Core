@@ -96,7 +96,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		gb.testTimeout = 5000
 	}
 	if gb.maxFailedTimes == 0 {
-		gb.maxFailedTimes = 5
+		gb.maxFailedTimes = 3
 	}
 
 	return gb
@@ -263,7 +263,10 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	}
 }
 
-const quicBlackholeCheckCooldownMs = 3000
+const (
+	quicBlackholeCheckCooldownMs = 3000
+	minFailoverWindow            = 30 * time.Second
+)
 
 func isQUICAdapter(adapterType C.AdapterType) bool {
 	switch adapterType {
@@ -299,6 +302,26 @@ func isQUICBlackholeError(err error) bool {
 	return false
 }
 
+func isSevereHandshakeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"reality",
+		"invalid reality",
+		"bad record mac",
+		"tls:",
+		"x509:",
+		"handshake",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (gb *GroupBase) triggerDebouncedHealthCheck(fn func()) {
 	nowMs := time.Now().UnixMilli()
 	prev := gb.lastAutoCheckUnixMs.Load()
@@ -325,31 +348,45 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 
 	go func() {
 		if strings.Contains(err.Error(), "connection refused") ||
-			(isQUICAdapter(adapterType) && isQUICBlackholeError(err)) {
+			(isQUICAdapter(adapterType) && isQUICBlackholeError(err)) ||
+			isSevereHandshakeError(err) {
 			log.Warnln("ProxyGroup %s (%s) fast-failover triggered: %v", gb.Name(), adapterType, err)
 			gb.triggerDebouncedHealthCheck(fn)
 			return
 		}
 
+		window := time.Duration(gb.testTimeout*gb.maxFailedTimes) * time.Millisecond
+		if window < minFailoverWindow {
+			window = minFailoverWindow
+		}
+
 		gb.failedTestMux.Lock()
-		defer gb.failedTestMux.Unlock()
+		if gb.failedTimes > 0 && time.Since(gb.failedTime) > window {
+			// Previous failure burst expired; start a fresh window with this failure.
+			gb.failedTimes = 1
+			gb.failedTime = time.Now()
+			gb.failedTestMux.Unlock()
+			return
+		}
 
 		gb.failedTimes++
 		if gb.failedTimes == 1 {
 			log.Debugln("ProxyGroup: %s first failed", gb.Name())
 			gb.failedTime = time.Now()
-		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
-				return
-			}
+			gb.failedTestMux.Unlock()
+			return
+		}
 
-			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
-			if gb.failedTimes >= gb.maxFailedTimes {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				gb.failedTimes = 0
-				fn()
-			}
+		log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
+		shouldTrigger := gb.failedTimes >= gb.maxFailedTimes
+		if shouldTrigger {
+			log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+			gb.failedTimes = 0
+		}
+		gb.failedTestMux.Unlock()
+
+		if shouldTrigger {
+			gb.triggerDebouncedHealthCheck(fn)
 		}
 	}()
 }

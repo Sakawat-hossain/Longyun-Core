@@ -534,7 +534,7 @@ func DefaultRawConfig() *RawConfig {
 		NTP: RawNTP{
 			Enable:        true,
 			WriteToSystem: false,
-			Server:        "ntp.aliyun.com",
+			Server:        "time.cloudflare.com",
 			Port:          123,
 			Interval:      30,
 		},
