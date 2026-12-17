@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 
@@ -91,11 +92,24 @@ func (p *Pool) CloneFrom(o *Pool) {
 	if o == nil || p == o {
 		return
 	}
-	o.mux.Lock()
-	defer o.mux.Unlock()
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	// Lock in canonical address order to prevent ABBA deadlocks if two clones race.
+	if uintptr(unsafe.Pointer(p)) < uintptr(unsafe.Pointer(o)) {
+		p.mux.Lock()
+		defer p.mux.Unlock()
+		o.mux.Lock()
+		defer o.mux.Unlock()
+	} else {
+		o.mux.Lock()
+		defer o.mux.Unlock()
+		p.mux.Lock()
+		defer p.mux.Unlock()
+	}
 	o.store.CloneTo(p.store)
+
+	// the allocation state only matches the cloned entries if both pools cover the same range
+	if o.first == p.first && o.last == p.last {
+		p.offset, p.cycle = o.offset, o.cycle
+	}
 }
 
 func (p *Pool) get(host string) netip.Addr {
