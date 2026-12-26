@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -34,6 +37,11 @@ type Hysteria2 struct {
 
 	option *Hysteria2Option
 	client *hysteria2.Client
+
+	routeMu        sync.Mutex
+	finder         dialer.InterfaceFinder
+	revision       uint64
+	boundInterface string
 }
 
 type Hysteria2Option struct {
@@ -89,7 +97,39 @@ type Hysteria2RealmOption struct {
 	ALPN           []string `proxy:"alpn,omitempty"`
 }
 
+// A profile health check can establish QUIC before Windows installs TUN.
+// The UDP socket's interface is chosen when it opens. Reusing it across
+// TUN start, restart or stop can send the node's packets back into TUN.
+// Reset the shared session once per change, keeping the adapter reusable.
+func (h *Hysteria2) refreshRoute() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	h.routeMu.Lock()
+	defer h.routeMu.Unlock()
+	finder := dialer.DefaultInterfaceFinder.Load()
+	// The monitor can switch uplinks without replacing the finder. Its
+	// revision avoids a Windows route lookup for every stream.
+	var revision uint64
+	bound := dialer.DefaultInterface.Load()
+	if monitor, ok := finder.(interface{ RouteRevision() uint64 }); ok {
+		revision = monitor.RouteRevision()
+	} else if finder != nil && bound == "" {
+		// Custom finders need not expose monitor callbacks.
+		dst, err := netip.ParseAddr(h.option.Server)
+		if err != nil {
+			dst = netip.IPv4Unspecified()
+		}
+		bound = finder.FindInterfaceName(dst)
+	}
+	if h.finder != finder || h.revision != revision || h.boundInterface != bound {
+		h.finder, h.revision, h.boundInterface = finder, revision, bound
+		_ = h.client.CloseWithError(errors.New("TUN interface changed"))
+	}
+}
+
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	h.refreshRoute()
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		return nil, err
@@ -101,6 +141,7 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
+	h.refreshRoute()
 	pc, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		return nil, err

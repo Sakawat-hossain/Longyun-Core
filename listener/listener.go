@@ -440,62 +440,62 @@ func ReCreateTProxy(port int, tunnel C.Tunnel) {
 	log.Infoln("TProxy server listening at: %s", tproxyListener.Address())
 }
 
-func ReCreateMixed(port int, tunnel C.Tunnel) {
+// ReCreateMixed only publishes a usable pair. In particular, a failed UDP
+// bind must never leave a closed TCP listener advertised by GetPorts.
+func ReCreateMixed(port int, tunnel C.Tunnel) (err error) {
 	mixedMux.Lock()
 	defer mixedMux.Unlock()
-
-	var err error
 	defer func() {
 		if err != nil {
 			log.Errorln("Start Mixed(http+socks) server error: %s", err.Error())
 		}
 	}()
-
 	addr := genAddr(bindAddress, port, allowLan)
-
-	shouldTCPIgnore := false
-	shouldUDPIgnore := false
-
-	if mixedListener != nil {
-		if mixedListener.RawAddress() != addr {
-			mixedListener.Close()
-			mixedListener = nil
-		} else {
-			shouldTCPIgnore = true
-		}
+	if mixedListener != nil && mixedUDPLister != nil &&
+		mixedListener.RawAddress() == addr && mixedUDPLister.RawAddress() == addr {
+		return nil
 	}
-	if mixedUDPLister != nil {
-		if mixedUDPLister.RawAddress() != addr {
-			mixedUDPLister.Close()
-			mixedUDPLister = nil
-		} else {
-			shouldUDPIgnore = true
-		}
+	// An address change on the same port can overlap the old bind.
+	// For other ports keep the working pair until both new binds succeed.
+	if portIsZero(addr) || (mixedListener != nil && sameListenPort(mixedListener.RawAddress(), addr)) {
+		closeMixedLocked()
 	}
-
-	if shouldTCPIgnore && shouldUDPIgnore {
-		return
-	}
-
 	if portIsZero(addr) {
-		return
+		return nil
 	}
-
-	mixedListener, err = mixed.New(addr, tunnel)
+	tcp, err := mixed.New(addr, tunnel)
 	if err != nil {
-		return
+		return err
 	}
-
-	mixedUDPLister, err = socks.NewUDP(addr, tunnel)
+	udp, err := socks.NewUDP(addr, tunnel)
 	if err != nil {
-		mixedListener.Close()
-		return
+		_ = tcp.Close()
+		return err
 	}
-
-	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
+	closeMixedLocked()
+	mixedListener, mixedUDPLister = tcp, udp
+	log.Infoln("Mixed(http+socks) proxy listening at: %s", tcp.Address())
+	return nil
 }
 
-func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+func sameListenPort(a, b string) bool {
+	_, first, err := net.SplitHostPort(a)
+	_, second, otherErr := net.SplitHostPort(b)
+	return err == nil && otherErr == nil && first == second
+}
+
+func closeMixedLocked() {
+	if mixedListener != nil {
+		_ = mixedListener.Close()
+		mixedListener = nil
+	}
+	if mixedUDPLister != nil {
+		_ = mixedUDPLister.Close()
+		mixedUDPLister = nil
+	}
+}
+
+func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) (err error) {
 	tunConf.Sort()
 
 	tunMux.Lock()
@@ -504,7 +504,6 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		tunMux.Unlock()
 	}()
 
-	var err error
 	defer func() {
 		if err != nil {
 			log.Errorln("Start TUN listening error: %s", err.Error())
@@ -530,6 +529,7 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+	return nil
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
@@ -679,11 +679,13 @@ func GetPorts() *Ports {
 		ports.TProxyPort = port
 	}
 
-	if mixedListener != nil {
+	mixedMux.Lock()
+	if mixedListener != nil && mixedUDPLister != nil {
 		_, portStr, _ := net.SplitHostPort(mixedListener.Address())
 		port, _ := strconv.Atoi(portStr)
 		ports.MixedPort = port
 	}
+	mixedMux.Unlock()
 
 	if shadowSocksListener != nil {
 		ports.ShadowSocksConfig = shadowSocksListener.Config()

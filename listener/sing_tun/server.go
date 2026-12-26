@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -364,6 +365,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
+		var revision atomic.Uint64
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
@@ -371,6 +373,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
 			iface.FlushCache()
+			revision.Add(1)
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
 		})
 		err = defaultInterfaceMonitor.Start()
@@ -381,6 +384,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 
 		if options.AutoDetectInterface {
 			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
+				revision:                &revision,
 				tunName:                 tunName,
 				defaultInterfaceMonitor: defaultInterfaceMonitor,
 			}
@@ -606,7 +610,13 @@ func (l *Listener) OnReload() {
 	}
 }
 
+// RouteRevision changes when the same TUN listener observes a new uplink.
+func (d *cDialerInterfaceFinder) RouteRevision() uint64 {
+	return d.revision.Load()
+}
+
 type cDialerInterfaceFinder struct {
+	revision                *atomic.Uint64
 	tunName                 string
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
 }

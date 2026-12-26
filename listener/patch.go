@@ -42,14 +42,7 @@ func StopListener() {
 	tproxyMux.Unlock()
 
 	mixedMux.Lock()
-	if mixedListener != nil {
-		_ = mixedListener.Close()
-		mixedListener = nil
-	}
-	if mixedUDPLister != nil {
-		_ = mixedUDPLister.Close()
-		mixedUDPLister = nil
-	}
+	closeMixedLocked()
 	mixedMux.Unlock()
 
 	tunMux.Lock()
