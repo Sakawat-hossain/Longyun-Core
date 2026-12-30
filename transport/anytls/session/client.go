@@ -75,6 +75,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	if !c.disableReuse {
 		session = c.getIdleSession()
 	}
+	reused := session != nil
 	if session == nil {
 		session, err = c.createSession(ctx)
 	}
@@ -82,6 +83,16 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
 	stream, err = session.OpenStream()
+	// Retry only the stream setup on an idle session. No application
+	// bytes have been passed to this method, so there is nothing to replay.
+	if err != nil && reused && ctx.Err() == nil && c.die.Err() == nil {
+		session.Close()
+		session, err = c.createSession(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to replace idle session: %w", err)
+		}
+		stream, err = session.OpenStream()
+	}
 	if err != nil {
 		session.Close()
 		return nil, fmt.Errorf("failed to create stream: %w", err)
@@ -101,8 +112,10 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 				session.Close()
 			default:
 				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
+				if !session.IsClosed() && c.die.Err() == nil {
+					session.idleSince = time.Now()
+					c.idleSession.Insert(math.MaxUint64-session.seq, session)
+				}
 				c.idleSessionLock.Unlock()
 			}
 		}

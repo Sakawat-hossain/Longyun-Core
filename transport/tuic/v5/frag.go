@@ -16,8 +16,14 @@ import (
 // "-3" from quic-go's DatagramFrame.MaxDataLen
 var MaxFragSize = 1200 - PacketOverHead - 3
 
-func fragWriteNative(quicConn *quic.Conn, packet Packet, buf *bytes.Buffer, fragSize int) (err error) {
+func fragWriteNative(send func([]byte) error, packet Packet, buf *bytes.Buffer, fragSize int) (err error) {
 	fullPayload := packet.DATA
+	if fragSize <= 0 || (len(fullPayload)+fragSize-1)/fragSize > 255 {
+		if fragSize < 0 {
+			fragSize = 0
+		}
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(fragSize)}
+	}
 	off := 0
 	fragID := uint8(0)
 	fragCount := uint8((len(fullPayload) + fragSize - 1) / fragSize) // round up
@@ -39,7 +45,7 @@ func fragWriteNative(quicConn *quic.Conn, packet Packet, buf *bytes.Buffer, frag
 			return
 		}
 		data := buf.Bytes()
-		err = quicConn.SendDatagram(data)
+		err = send(data)
 		if err != nil {
 			return
 		}

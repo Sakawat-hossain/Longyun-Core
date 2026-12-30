@@ -38,8 +38,9 @@ func NewServerHandler(option *ServerOption, quicConn *quic.Conn, uuid uuid.UUID)
 
 type serverHandler struct {
 	*ServerOption
-	quicConn *quic.Conn
-	uuid     uuid.UUID
+	datagrams datagramWriter
+	quicConn  *quic.Conn
+	uuid      uuid.UUID
 
 	authCh   chan struct{}
 	authOk   atomic.Bool
@@ -105,6 +106,7 @@ func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayM
 	}
 
 	pc := &quicStreamPacketConn{
+		writer:                &s.datagrams,
 		connId:                assocId,
 		quicConn:              s.quicConn,
 		inputConn:             nil,

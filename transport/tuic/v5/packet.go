@@ -15,7 +15,22 @@ import (
 	"github.com/metacubex/randv2"
 )
 
+// The QUIC queue signals space on a one-slot channel. Share a writer
+// across associations so only one sender waits on that signal at a time.
+// Use a different lock from the connection lock so Close can still wake it.
+type datagramWriter struct{ mu sync.Mutex }
+
+func (w *datagramWriter) send(closed *atomic.Bool, write func([]byte) error, data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if closed.Load() {
+		return net.ErrClosed
+	}
+	return write(data)
+}
+
 type quicStreamPacketConn struct {
+	writer    *datagramWriter
 	connId    uint16
 	quicConn  *quic.Conn
 	inputConn *N.BufferedConn
@@ -29,14 +44,14 @@ type quicStreamPacketConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
-	closed    bool
+	closed    atomic.Bool
 
 	deFragger
 }
 
 func (q *quicStreamPacketConn) Close() error {
 	q.closeOnce.Do(func() {
-		q.closed = true
+		q.closed.Store(true)
 		q.closeErr = q.close()
 	})
 	return q.closeErr
@@ -53,7 +68,6 @@ func (q *quicStreamPacketConn) close() (err error) {
 	}
 	if q.inputConn != nil {
 		_ = q.inputConn.Close()
-		q.inputConn = nil
 
 		buf := pool.GetBuffer()
 		defer pool.PutBuffer(buf)
@@ -139,7 +153,7 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err erro
 	if len(p) > 0xffff { // uint16 max
 		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 0xffff}
 	}
-	if q.closed {
+	if q.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	if q.writeClosed != nil && q.writeClosed.Load() {
@@ -176,20 +190,23 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err erro
 			return
 		}
 	default: // native
+		send := func(data []byte) error {
+			return q.writer.send(&q.closed, q.quicConn.SendDatagram, data)
+		}
 		if len(p) > q.maxUdpRelayPacketSize {
-			err = fragWriteNative(q.quicConn, packet, buf, q.maxUdpRelayPacketSize)
+			err = fragWriteNative(send, packet, buf, q.maxUdpRelayPacketSize)
 		} else {
 			err = packet.WriteTo(buf)
 			if err != nil {
 				return
 			}
 			data := buf.Bytes()
-			err = q.quicConn.SendDatagram(data)
+			err = send(data)
 		}
 
 		var tooLarge *quic.DatagramTooLargeError
 		if errors.As(err, &tooLarge) {
-			err = fragWriteNative(q.quicConn, packet, buf, int(tooLarge.MaxDatagramPayloadSize)-PacketOverHead)
+			err = fragWriteNative(send, packet, buf, int(tooLarge.MaxDatagramPayloadSize)-PacketOverHead)
 		}
 		if err != nil {
 			return

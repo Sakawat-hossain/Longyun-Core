@@ -38,6 +38,7 @@ type clientImpl struct {
 
 	quicConn  *quic.Conn
 	connMutex sync.Mutex
+	datagrams datagramWriter
 
 	openStreams atomic.Int64
 	closed      atomic.Bool
@@ -339,6 +340,7 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 		}
 	}
 	pc := &quicStreamPacketConn{
+		writer:                &t.datagrams,
 		connId:                connId,
 		quicConn:              quicConn,
 		inputConn:             N.NewBufferedConn(pipe2),
